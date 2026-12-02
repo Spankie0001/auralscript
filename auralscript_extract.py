@@ -1,5 +1,5 @@
 """
-AuralScript Extractor v2.3
+AuralScript Extractor v2.4
 Converts an MP3/WAV file into a structured text schema that can be
 read and analyzed by an LLM to identify genre, style, and sonic character.
 
@@ -7,6 +7,10 @@ Usage:
     python auralscript_extract.py "your_song.mp3"
     python auralscript_extract.py "your_song.mp3" --out "output.txt"
     python auralscript_extract.py "your_song.mp3" --processed   (DAW-processed files)
+    python auralscript_extract.py "your_song.mp3" --fingerprint (export 2-8kHz PNG)
+    python auralscript_extract.py "your_song.mp3" --processed --fingerprint
+    python auralscript_extract.py "your_song.mp3" --no-lyrics      (skip Whisper, faster)
+    python auralscript_extract.py "your_song.mp3" --whisper-model large-v3-turbo --quiet
 
 Requirements:
     pip install librosa numpy scipy soundfile
@@ -18,23 +22,27 @@ Optional (PANNs neural audio tagging):
       - class_labels_indices.csv  (from Google AudioSet)
       - Cnn14_mAP=0.431.pth      (from Zenodo record 3987831)
 
+Optional (fingerprint PNG export):
+    pip install matplotlib
+
 What AuralScript captures:
-    META          BPM, key, tempo stability, beat strength
-    ENERGY        RMS, dynamic range, loudness level
-    BASS          Sub vs mid-bass balance, bass character
-    ONSET DENSITY Arrangement busyness, hits per second
-    SPECTRUM      Brightness, centroid, bandwidth
-    DISTORTION    HF noise floor distortion estimate
-    STRUCTURE     Quiet/loud pattern, verse-chorus detection
-    HARMONIC      Chord complexity, tonal stability
-    REVERB/ROOM   Decay time, electronic vs organic hint
-    STEREO WIDTH  Mono vs wide mix
-    TEXTURE       Harmonic/percussive balance, roughness, MFCCs
-    VOCAL         Vocal presence and character in mix
-    TRANSIENTS    Attack sharpness
-    WAVEFORM      ASCII amplitude plot
-    TIMELINE      16-segment breakdown with key, energy, vocal, pitch confidence
-    PANNS TAGS    Neural audio tagging (optional, requires PANNs install)
+    META             BPM, key, tempo stability, beat strength
+    ENERGY           RMS, dynamic range, loudness level
+    BASS             Sub vs mid-bass balance, bass character
+    ONSET DENSITY    Arrangement busyness, hits per second
+    SPECTRUM         Brightness, centroid, bandwidth
+    DISTORTION       HF noise floor distortion estimate
+    STRUCTURE        Quiet/loud pattern, verse-chorus detection
+    HARMONIC         Chord complexity, tonal stability
+    REVERB/ROOM      Decay time, electronic vs organic hint
+    STEREO WIDTH     Mono vs wide mix
+    TEXTURE          Harmonic/percussive balance, roughness, MFCCs
+    VOCAL            Vocal presence and character in mix
+    TRANSIENTS       Attack sharpness
+    WAVEFORM         ASCII amplitude plot
+    TIMELINE         16-segment breakdown with key, energy, vocal, pitch confidence
+    FINGERPRINT ZONE 2-8kHz spectrogram PNG + uniformity score (--fingerprint flag)
+    PANNS TAGS       Neural audio tagging (optional, requires PANNs install)
 """
 
 import librosa
@@ -43,6 +51,14 @@ import argparse
 import os
 import sys
 from datetime import datetime
+
+try:
+    import matplotlib
+    matplotlib.use('Agg')
+    import matplotlib.pyplot as plt
+    MATPLOTLIB_AVAILABLE = True
+except ImportError:
+    MATPLOTLIB_AVAILABLE = False
 
 PANNS_AVAILABLE = False  # default
 
@@ -91,7 +107,7 @@ def estimate_stereo_width(filepath):
         return None, None
 
 
-def extract(filepath, out_path=None, processed=False):
+def extract(filepath, out_path=None, processed=False, fingerprint=False):
     print(f"[AuralScript] Loading: {filepath}")
 
     # Stereo width — must load before mono conversion
@@ -102,11 +118,6 @@ def extract(filepath, out_path=None, processed=False):
         y, sr = librosa.load(filepath, sr=None, mono=True)
     except Exception as e:
         print(f"ERROR: Could not load file. {e}")
-        sys.exit(1)
-
-    # Silent or empty audio breaks the structure analysis — fail with a clear message instead
-    if y.size == 0 or np.max(np.abs(y)) < 1e-4:
-        print("ERROR: File is silent or empty (peak below -80 dBFS). Nothing to analyze.")
         sys.exit(1)
 
     duration = librosa.get_duration(y=y, sr=sr)
@@ -704,13 +715,15 @@ def extract(filepath, out_path=None, processed=False):
     whisper_transcript = None
     whisper_error = None
 
-    if WHISPER_AVAILABLE:
+    if WHISPER_AVAILABLE and not os.environ.get("AURAL_NO_LYRICS"):
         try:
             print("[AuralScript] Running Whisper language detection...")
-            model = WhisperModel("small", device="cpu", compute_type="int8")
-            segments, info = model.transcribe(filepath, beam_size=5,
+            model = WhisperModel(os.environ.get("AURAL_WHISPER", "small"), device="cpu", compute_type="int8",
+                                 download_root=os.environ.get("AURAL_WHISPER_DIR") or None,
+                                 cpu_threads=int(os.environ.get("AURAL_THREADS", "0")))
+            segments, info = model.transcribe(librosa.load(filepath, sr=16000, mono=True)[0], beam_size=5,
                                               language=None,  # auto-detect
-                                              task="transcribe")
+                                              task="transcribe", vad_filter=True)
             whisper_language = info.language
             whisper_language_prob = round(info.language_probability, 3)
 
@@ -738,7 +751,7 @@ def extract(filepath, out_path=None, processed=False):
     filename = os.path.basename(filepath)
     lines = []
     lines.append("=" * 65)
-    lines.append("AURALSCRIPT v2.3")
+    lines.append("AURALSCRIPT v2.4")
     lines.append(f"Generated: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
     lines.append(f"Source:    {filename}")
     lines.append(f"Mode:      {'DAW-Processed (--processed)' if processed else 'Raw Suno Output'}")
@@ -860,6 +873,83 @@ def extract(filepath, out_path=None, processed=False):
         )
         prev_rms = seg['rms']
 
+    lines.append("\n── FINGERPRINT ZONE (2-8kHz) ──────────────────────────────────")
+
+    # ── FINGERPRINT ZONE (optional PNG export) ────────────────────────────────
+    fingerprint_path = None
+    fingerprint_uniformity = None
+    fingerprint_variation = None
+
+    if fingerprint and MATPLOTLIB_AVAILABLE:
+        try:
+            print("[AuralScript] Generating fingerprint PNG...")
+            D = np.abs(librosa.stft(y, n_fft=2048, hop_length=512))
+            D_db = librosa.amplitude_to_db(D, ref=np.max)
+            freqs = librosa.fft_frequencies(sr=sr, n_fft=2048)
+            freq_mask = (freqs >= 2000) & (freqs <= 8000)
+            D_zone = D_db[freq_mask, :]
+            col_means = np.mean(D_zone, axis=0)
+            col_std = np.std(D_zone, axis=0)
+            fingerprint_uniformity = round(float(1.0 - np.std(col_means) / (np.abs(np.mean(col_means)) + 1e-9)), 3)
+            fingerprint_variation = round(float(np.mean(col_std)), 3)
+            times = librosa.frames_to_time(np.arange(D_zone.shape[1]), sr=sr, hop_length=512)
+            fig, axes = plt.subplots(2, 1, figsize=(12, 7))
+            fig.patch.set_facecolor('#1a1a1a')
+            ax1 = axes[0]
+            img1 = ax1.imshow(
+                librosa.amplitude_to_db(np.abs(librosa.stft(y)), ref=np.max),
+                aspect='auto', origin='lower', cmap='magma',
+                extent=[0, times[-1], 0, sr/2/1000])
+            ax1.set_facecolor('#1a1a1a')
+            ax1.set_title('Full Spectrum', color='white', fontsize=11, pad=6)
+            ax1.set_ylabel('kHz', color='#aaaaaa', fontsize=9)
+            ax1.tick_params(colors='#888888', labelsize=8)
+            ax1.axhline(y=2, color='#00ff88', linewidth=0.8, linestyle='--', alpha=0.6)
+            ax1.axhline(y=8, color='#00ff88', linewidth=0.8, linestyle='--', alpha=0.6)
+            ax1.text(times[-1]*0.01, 4.5, 'fingerprint zone', color='#00ff88', fontsize=8, alpha=0.8)
+            plt.colorbar(img1, ax=ax1, format='%+2.0f dB', fraction=0.02, pad=0.02).ax.tick_params(colors='#888888', labelsize=7)
+            ax2 = axes[1]
+            img2 = ax2.imshow(
+                D_zone, aspect='auto', origin='lower', cmap='magma',
+                extent=[0, times[-1], 2, 8])
+            ax2.set_facecolor('#1a1a1a')
+            ax2.set_title(
+                f'Fingerprint Zone: 2-8kHz  |  Uniformity: {fingerprint_uniformity:.3f}  |  Variation: {fingerprint_variation:.1f} dB',
+                color='white', fontsize=10, pad=6)
+            ax2.set_ylabel('kHz', color='#aaaaaa', fontsize=9)
+            ax2.set_xlabel('Time (s)', color='#aaaaaa', fontsize=9)
+            ax2.tick_params(colors='#888888', labelsize=8)
+            plt.colorbar(img2, ax=ax2, format='%+2.0f dB', fraction=0.02, pad=0.02).ax.tick_params(colors='#888888', labelsize=7)
+            fig.suptitle(f'AuralScript Fingerprint - {os.path.basename(filepath)}', color='white', fontsize=12, y=1.01)
+            plt.tight_layout()
+            base_fp = os.path.splitext(out_path or filepath)[0]
+            fingerprint_path = base_fp + "_fingerprint.png"
+            plt.savefig(fingerprint_path, dpi=150, bbox_inches='tight', facecolor='#1a1a1a')
+            plt.close()
+            print(f"[AuralScript] Fingerprint PNG saved: {fingerprint_path}")
+        except Exception as e:
+            print(f"[AuralScript] Fingerprint error: {e}")
+            fingerprint_path = None
+
+    if not fingerprint:
+        lines.append("  Status:              Not run (add --fingerprint flag to generate)")
+    elif not MATPLOTLIB_AVAILABLE:
+        lines.append("  Status:              matplotlib not installed (pip install matplotlib)")
+    elif fingerprint_path is None:
+        lines.append("  Status:              Error during generation (check console)")
+    else:
+        lines.append(f"  PNG:                 {os.path.basename(fingerprint_path)}")
+        lines.append(f"  Uniformity score:    {fingerprint_uniformity}  (higher = more AI-like, 1.0 = perfectly flat)")
+        lines.append(f"  Variation score:     {fingerprint_variation} dB  (lower = more AI-like, organic = higher)")
+        if fingerprint_uniformity is not None:
+            if fingerprint_uniformity > 0.85:
+                fp_label = "High AI likelihood -- very uniform energy in fingerprint zone"
+            elif fingerprint_uniformity > 0.70:
+                fp_label = "Moderate AI likelihood -- some uniformity detected"
+            else:
+                fp_label = "Low AI likelihood -- organic variation in fingerprint zone"
+            lines.append(f"  Assessment:          {fp_label}")
+
     lines.append("\n── PANNS AUDIO TAGS ──────────────────────────────────────────")
     if not PANNS_AVAILABLE:
         lines.append("  Status:              Not installed (pip install panns-inference torch)")
@@ -884,6 +974,8 @@ def extract(filepath, out_path=None, processed=False):
         lines.append("  Status:              Not installed (pip install faster-whisper)")
     elif whisper_error:
         lines.append(f"  Status:              Error — {whisper_error}")
+    elif whisper_transcript is None:
+        lines.append("  Status:              Skipped")
     else:
         lang_name = whisper_language.upper() if whisper_language else "Unknown"
         lines.append(f"  Language:            {lang_name}  (confidence: {whisper_language_prob})")
@@ -924,15 +1016,30 @@ def extract(filepath, out_path=None, processed=False):
         f.write(output)
 
     print(f"[AuralScript] Saved to: {out_path}")
-    print("\n" + output)
+    if not os.environ.get("AURAL_QUIET"):
+        print("\n" + output)
     return output
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="AuralScript Extractor v1.7")
+    parser = argparse.ArgumentParser(description="AuralScript Extractor v2.4")
     parser.add_argument("filepath", help="Path to MP3 or WAV file")
     parser.add_argument("--out", help="Output .txt path (optional)", default=None)
+    parser.add_argument("--no-lyrics", action="store_true",
+                        help="Skip Whisper language/lyrics (faster)")
+    parser.add_argument("--whisper-model", default=None,
+                        help="faster-whisper model name or path (default: small), e.g. large-v3-turbo")
+    parser.add_argument("--quiet", action="store_true",
+                        help="Don't print the report, only save it")
     parser.add_argument("--processed", action="store_true",
                         help="Flag if file has been through a DAW (adjusts thresholds)")
+    parser.add_argument("--fingerprint", action="store_true",
+                        help="Export zoomed 2-8kHz spectrogram PNG alongside txt output")
     args = parser.parse_args()
-    extract(args.filepath, args.out, processed=args.processed)
+    if args.no_lyrics:
+        os.environ["AURAL_NO_LYRICS"] = "1"
+    if args.whisper_model:
+        os.environ["AURAL_WHISPER"] = args.whisper_model
+    if args.quiet:
+        os.environ["AURAL_QUIET"] = "1"
+    extract(args.filepath, args.out, processed=args.processed, fingerprint=args.fingerprint)

@@ -34,6 +34,8 @@ AuralScript extracts and serializes the following from any MP3 or WAV file:
 | TRANSIENTS | Attack sharpness (Peak/Mean ratio) |
 | WAVEFORM | ASCII amplitude plot of the full song |
 | TIMELINE | 16-segment breakdown: energy, key, vocal, pitch confidence |
+| FINGERPRINT ZONE | 2–8 kHz spectrogram PNG + uniformity/variation scores (`--fingerprint`, needs matplotlib) |
+| WHISPER | Language + lyrics transcript (optional, `pip install faster-whisper`) |
 | PANNS TAGS | Neural audio tagging — genre, instrument, vocal style (optional) |
 
 ---
@@ -125,6 +127,16 @@ Output saved as: `your_song_auralscript.txt`
 python auralscript_extract.py "your_song.mp3" --out "results/song_v1.txt"
 ```
 
+### More options (v2.4)
+```
+python auralscript_extract.py "your_song.mp3" --fingerprint                 # 2-8 kHz PNG saved next to the .txt
+python auralscript_extract.py "your_song.mp3" --no-lyrics                   # skip Whisper (faster)
+python auralscript_extract.py "your_song.mp3" --whisper-model large-v3-turbo  # better lyrics (default: small)
+python auralscript_extract.py "your_song.mp3" --quiet                       # save only, don't print
+```
+Environment overrides (handy when AuralScript runs inside another tool): `AURAL_WHISPER` (model), `AURAL_WHISPER_DIR`
+(model cache folder), `AURAL_THREADS` (CPU threads, 0 = auto), `AURAL_NO_LYRICS=1`, `AURAL_QUIET=1`.
+
 ### DAW-processed files
 If the file has been through a DAW (edited, mixed, mastered beyond the raw Suno output), add `--processed`. This adjusts thresholds for the structure detector and distortion estimator:
 ```
@@ -169,6 +181,18 @@ The key genre-separating signals discovered during development:
 | Distortion HF/Mid | -6 to -8 dB | -10 to -14 dB |
 
 ---
+
+## Changelog
+
+**v2.4**
+- Fingerprint zone: `--fingerprint` exports a 2–8 kHz spectrogram PNG with uniformity/variation scores
+  (higher uniformity / lower variation = more AI-like — experimental, not yet validated on a labelled set)
+- Fix: Whisper crashed on current faster-whisper/PyAV (`open() got an unexpected keyword argument 'metadata_errors'`);
+  audio is now decoded with librosa and passed to Whisper directly
+- Fix: crash at the end when Whisper was installed but lyrics were skipped
+- Whisper uses voice-activity filtering (fewer made-up lyrics in instrumental parts)
+- Fingerprint PNG is saved next to the output `.txt` (not next to the song, which may be read-only)
+- New flags `--no-lyrics`, `--whisper-model`, `--quiet`; report header now says v2.4
 
 ## Limitations
 
