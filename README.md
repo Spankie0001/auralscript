@@ -13,6 +13,16 @@ The core idea: AI music generators like Suno AI produce outputs that often drift
 
 ---
 
+## Compare Suno takes quickly
+
+With Python 3.9+ and FFmpeg on PATH, run the CPU-only comparison before the full extractor. No model downloads or audio uploads are needed.
+
+```sh
+python auralscript_compare.py "take A.mp3" "take B.wav" --limit 240 > comparison.tsv
+```
+
+Open the TSV in a spreadsheet or paste it alongside the Session Docs. Positive margin means seconds left. Exactly 240 seconds fails the default under-four-minute check. Use --limit 200 for a 3:20 cutoff. Compare integrated loudness (LUFS), loudness range (LU) and true peak (dBTP) before judging arrangement differences. These measurements alone cannot identify instruments or prove prompt adherence.
+
 ## What it does
 
 AuralScript extracts and serializes the following from any MP3 or WAV file:
